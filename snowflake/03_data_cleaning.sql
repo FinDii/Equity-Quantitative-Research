@@ -1,0 +1,157 @@
+USE ROLE SYSADMIN;
+USE WAREHOUSE RESEARCH_WH;
+USE DATABASE EQUITY_RESEARCH;
+USE SCHEMA CLEAN; --切换到CLEAN，不是 RAW
+
+-- 1. Standardization and data quality flags
+
+CREATE OR REPLACE VIEW CLEAN.V_DAILY_PRICES_VALIDATED AS
+
+SELECT
+    TRIM(UPPER(TS_CODE)) AS TS_CODE,
+    TRADE_DATE::DATE AS TRADE_DATE,
+
+    OPEN,
+    HIGH,
+    LOW,
+    CLOSE,
+    PRE_CLOSE,
+    CHANGE,
+    PCT_CHG,
+    VOL,
+    AMOUNT,
+
+    -- Convert percentage points to decimal return
+    PCT_CHG / 100.0 AS DAILY_RETURN,
+
+    -- Missing data flag
+    CASE
+        WHEN TS_CODE IS NULL
+          OR TRIM(TS_CODE) = ''
+          OR TRADE_DATE IS NULL
+          OR OPEN IS NULL
+          OR HIGH IS NULL
+          OR LOW IS NULL
+          OR CLOSE IS NULL
+          OR PRE_CLOSE IS NULL
+          OR CHANGE IS NULL
+          OR PCT_CHG IS NULL
+          OR VOL IS NULL
+          OR AMOUNT IS NULL
+        THEN 1
+        ELSE 0
+    END AS FLAG_MISSING,
+
+    -- Invalid price flag
+    CASE
+        WHEN OPEN <= 0
+          OR HIGH <= 0
+          OR LOW <= 0
+          OR CLOSE <= 0
+          OR PRE_CLOSE <= 0
+        THEN 1
+        ELSE 0
+    END AS FLAG_INVALID_PRICE,
+
+    -- Invalid volume flag
+    CASE
+        WHEN VOL < 0 OR AMOUNT < 0
+        THEN 1
+        ELSE 0
+    END AS FLAG_INVALID_VOLUME,
+
+    -- OHLC consistency flag
+    CASE
+        WHEN HIGH < LOW
+          OR HIGH < GREATEST(OPEN, CLOSE)
+          OR LOW > LEAST(OPEN, CLOSE)
+        THEN 1
+        ELSE 0
+    END AS FLAG_INVALID_OHLC,
+
+    -- Return consistency flag
+    CASE
+        WHEN ABS(
+            PCT_CHG -
+            100.0 * (CLOSE - PRE_CLOSE)
+            / NULLIF(PRE_CLOSE, 0)
+        ) > 0.01
+        THEN 1
+        ELSE 0
+    END AS FLAG_RETURN_MISMATCH
+
+FROM RAW.DAILY_PRICES_RAW;
+
+SELECT *
+FROM CLEAN.V_DAILY_PRICES_VALIDATED
+LIMIT 10;
+
+SELECT
+    COUNT(*) AS TOTAL_ROWS,
+    SUM(FLAG_MISSING) AS MISSING_ROWS,
+    SUM(FLAG_INVALID_PRICE) AS INVALID_PRICE_ROWS,
+    SUM(FLAG_INVALID_VOLUME) AS INVALID_VOLUME_ROWS,
+    SUM(FLAG_INVALID_OHLC) AS INVALID_OHLC_ROWS,
+    SUM(FLAG_RETURN_MISMATCH) AS RETURN_MISMATCH_ROWS
+
+FROM CLEAN.V_DAILY_PRICES_VALIDATED;
+
+-- 2. Create research-eligible clean dataset
+
+CREATE OR REPLACE VIEW CLEAN.V_DAILY_PRICES_CLEAN AS
+
+SELECT
+    TS_CODE,
+    TRADE_DATE,
+    OPEN,
+    HIGH,
+    LOW,
+    CLOSE,
+    PRE_CLOSE,
+    CHANGE,
+    PCT_CHG,
+    DAILY_RETURN,
+    VOL,
+    AMOUNT,
+    FLAG_RETURN_MISMATCH
+
+FROM CLEAN.V_DAILY_PRICES_VALIDATED
+
+WHERE FLAG_MISSING = 0
+  AND FLAG_INVALID_PRICE = 0
+  AND FLAG_INVALID_VOLUME = 0
+  AND FLAG_INVALID_OHLC = 0;
+
+
+-- 3. Audit raw-to-clean data retention
+
+WITH RAW_COUNT AS (
+    SELECT COUNT(*) AS N_RAW
+    FROM RAW.DAILY_PRICES_RAW
+),
+
+CLEAN_COUNT AS (
+    SELECT COUNT(*) AS N_CLEAN
+    FROM CLEAN.V_DAILY_PRICES_CLEAN
+)
+
+SELECT
+    N_RAW,
+    N_CLEAN,
+
+    N_RAW - N_CLEAN AS EXCLUDED_ROWS,
+
+    ROUND(
+        100.0 * N_CLEAN / NULLIF(N_RAW, 0),
+        4
+    ) AS RETENTION_PCT
+
+FROM RAW_COUNT
+CROSS JOIN CLEAN_COUNT;
+
+SHOW VIEWS IN SCHEMA EQUITY_RESEARCH.CLEAN;
+-- Check normalized keys before downstream window calculations.
+SELECT TS_CODE, TRADE_DATE, COUNT(*) AS RECORD_COUNT
+FROM CLEAN.V_DAILY_PRICES_CLEAN
+GROUP BY TS_CODE, TRADE_DATE
+HAVING COUNT(*) > 1;

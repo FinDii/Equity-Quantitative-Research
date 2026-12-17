@@ -1,0 +1,287 @@
+USE ROLE SYSADMIN;
+USE WAREHOUSE RESEARCH_WH;
+USE DATABASE EQUITY_RESEARCH;
+USE SCHEMA RESEARCH;
+
+-- 1. Cross-sectional momentum Z-score
+
+SELECT
+    TS_CODE,
+    TRADE_DATE,
+    MOM_20D,
+
+    AVG(MOM_20D) OVER (
+        PARTITION BY TRADE_DATE
+    ) AS CS_MEAN,
+
+    STDDEV_SAMP(MOM_20D) OVER (
+        PARTITION BY TRADE_DATE
+    ) AS CS_STD,
+
+    (MOM_20D - AVG(MOM_20D) OVER (
+        PARTITION BY TRADE_DATE
+    ))
+    / NULLIF(
+        STDDEV_SAMP(MOM_20D) OVER (
+            PARTITION BY TRADE_DATE
+        ), 0
+    ) AS MOM_ZSCORE
+
+FROM RESEARCH.V_FACTOR_FEATURES
+WHERE MOM_20D IS NOT NULL
+ORDER BY TRADE_DATE DESC, MOM_ZSCORE DESC;
+
+-- 2. Cross-sectional momentum ranking
+
+SELECT
+    TS_CODE,
+    TRADE_DATE,
+    MOM_20D,
+
+    RANK() OVER (
+        PARTITION BY TRADE_DATE
+        ORDER BY MOM_20D DESC
+    ) AS MOM_RANK,
+
+    DENSE_RANK() OVER (
+        PARTITION BY TRADE_DATE
+        ORDER BY MOM_20D DESC
+    ) AS MOM_DENSE_RANK,
+
+    ROW_NUMBER() OVER (
+        PARTITION BY TRADE_DATE
+        ORDER BY MOM_20D DESC, TS_CODE
+    ) AS MOM_ROW_NUMBER,
+
+    PERCENT_RANK() OVER (
+        PARTITION BY TRADE_DATE
+        ORDER BY MOM_20D ASC
+    ) AS MOM_PERCENTILE,
+
+    NTILE(5) OVER (
+        PARTITION BY TRADE_DATE
+        ORDER BY MOM_20D DESC, TS_CODE
+    ) AS MOM_QUINTILE
+
+FROM RESEARCH.V_FACTOR_FEATURES
+WHERE MOM_20D IS NOT NULL
+ORDER BY TRADE_DATE DESC, MOM_RANK;
+
+-- ============================================================
+-- Cross-sectional Factor Engineering
+-- Daily winsorization, standardization and ranking
+-- ============================================================
+
+CREATE OR REPLACE VIEW
+    RESEARCH.V_CROSS_SECTIONAL_FACTORS AS
+
+WITH BASE AS (
+
+    SELECT
+        TS_CODE,
+        TRADE_DATE,
+        MOM_20D,
+        VOL_20D,
+        VOLUME_RATIO_20D
+
+    FROM RESEARCH.V_FACTOR_FEATURES
+
+    WHERE MOM_20D IS NOT NULL
+      AND VOL_20D IS NOT NULL
+      AND VOLUME_RATIO_20D IS NOT NULL
+),
+
+-- Step 1: Estimate daily percentile bounds
+
+DAILY_BOUNDS AS (
+
+    SELECT
+        TRADE_DATE,
+
+        PERCENTILE_CONT(0.01) WITHIN GROUP (
+            ORDER BY MOM_20D
+        ) AS MOM_P01,
+
+        PERCENTILE_CONT(0.99) WITHIN GROUP (
+            ORDER BY MOM_20D
+        ) AS MOM_P99,
+
+        PERCENTILE_CONT(0.01) WITHIN GROUP (
+            ORDER BY VOL_20D
+        ) AS VOL_P01,
+
+        PERCENTILE_CONT(0.99) WITHIN GROUP (
+            ORDER BY VOL_20D
+        ) AS VOL_P99,
+
+        PERCENTILE_CONT(0.01) WITHIN GROUP (
+            ORDER BY VOLUME_RATIO_20D
+        ) AS VOLUME_P01,
+
+        PERCENTILE_CONT(0.99) WITHIN GROUP (
+            ORDER BY VOLUME_RATIO_20D
+        ) AS VOLUME_P99
+
+    FROM BASE
+    GROUP BY TRADE_DATE
+),
+
+-- Step 2: Winsorize factor values
+
+WINSORIZED AS (
+
+    SELECT
+        B.*,
+
+        GREATEST(
+            D.MOM_P01,
+            LEAST(B.MOM_20D, D.MOM_P99)
+        ) AS MOM_WIN,
+
+        GREATEST(
+            D.VOL_P01,
+            LEAST(B.VOL_20D, D.VOL_P99)
+        ) AS VOL_WIN,
+
+        GREATEST(
+            D.VOLUME_P01,
+            LEAST(B.VOLUME_RATIO_20D, D.VOLUME_P99)
+        ) AS VOLUME_WIN
+
+    FROM BASE B
+
+    INNER JOIN DAILY_BOUNDS D
+        ON B.TRADE_DATE = D.TRADE_DATE
+),
+
+-- Step 3: Estimate cross-sectional statistics
+
+CS_STATS AS (
+
+    SELECT
+        *,
+
+        AVG(MOM_WIN) OVER (
+            PARTITION BY TRADE_DATE
+        ) AS MOM_MEAN,
+
+        STDDEV_SAMP(MOM_WIN) OVER (
+            PARTITION BY TRADE_DATE
+        ) AS MOM_STD,
+
+        AVG(VOL_WIN) OVER (
+            PARTITION BY TRADE_DATE
+        ) AS VOL_MEAN,
+
+        STDDEV_SAMP(VOL_WIN) OVER (
+            PARTITION BY TRADE_DATE
+        ) AS VOL_STD,
+
+        AVG(VOLUME_WIN) OVER (
+            PARTITION BY TRADE_DATE
+        ) AS VOLUME_MEAN,
+
+        STDDEV_SAMP(VOLUME_WIN) OVER (
+            PARTITION BY TRADE_DATE
+        ) AS VOLUME_STD
+
+    FROM WINSORIZED
+)
+
+-- Step 4: Standardize and rank
+
+SELECT
+    TS_CODE,
+    TRADE_DATE,
+
+    MOM_20D,
+    VOL_20D,
+    VOLUME_RATIO_20D,
+
+    MOM_WIN,
+    VOL_WIN,
+    VOLUME_WIN,
+
+    (MOM_WIN - MOM_MEAN)
+        / NULLIF(MOM_STD, 0)
+        AS MOM_ZSCORE,
+
+    (VOL_WIN - VOL_MEAN)
+        / NULLIF(VOL_STD, 0)
+        AS VOL_ZSCORE,
+
+    (VOLUME_WIN - VOLUME_MEAN)
+        / NULLIF(VOLUME_STD, 0)
+        AS VOLUME_ZSCORE,
+
+    RANK() OVER (
+        PARTITION BY TRADE_DATE
+        ORDER BY MOM_20D DESC
+    ) AS MOM_RANK,
+
+    PERCENT_RANK() OVER (
+        PARTITION BY TRADE_DATE
+        ORDER BY MOM_20D ASC
+    ) AS MOM_PERCENTILE,
+
+    NTILE(5) OVER (
+        PARTITION BY TRADE_DATE
+        ORDER BY MOM_20D DESC, TS_CODE
+    ) AS MOM_QUINTILE
+
+FROM CS_STATS;
+
+SELECT *
+FROM RESEARCH.V_CROSS_SECTIONAL_FACTORS
+
+WHERE TRADE_DATE = (
+    SELECT MAX(TRADE_DATE)
+    FROM RESEARCH.V_CROSS_SECTIONAL_FACTORS
+)
+
+ORDER BY MOM_RANK
+
+LIMIT 20;
+
+-- Quintile
+
+SELECT
+    TRADE_DATE,
+    MOM_QUINTILE,
+
+    COUNT(*) AS STOCK_COUNT,
+
+    AVG(MOM_20D) AS AVG_MOMENTUM,
+    AVG(MOM_ZSCORE) AS AVG_MOM_ZSCORE
+
+FROM RESEARCH.V_CROSS_SECTIONAL_FACTORS
+
+WHERE TRADE_DATE = (
+    SELECT MAX(TRADE_DATE)
+    FROM RESEARCH.V_CROSS_SECTIONAL_FACTORS
+)
+
+GROUP BY TRADE_DATE, MOM_QUINTILE
+
+ORDER BY MOM_QUINTILE;
+
+-- Multi-factor Score
+SELECT
+    TS_CODE,
+    TRADE_DATE,
+    MOM_ZSCORE,
+    VOL_ZSCORE,
+    VOLUME_ZSCORE,
+
+      0.5 * MOM_ZSCORE
+    - 0.3 * VOL_ZSCORE
+    + 0.2 * VOLUME_ZSCORE
+        AS COMPOSITE_SCORE
+
+FROM RESEARCH.V_CROSS_SECTIONAL_FACTORS
+
+WHERE MOM_ZSCORE IS NOT NULL
+  AND VOL_ZSCORE IS NOT NULL
+  AND VOLUME_ZSCORE IS NOT NULL
+
+ORDER BY TRADE_DATE DESC, COMPOSITE_SCORE DESC;

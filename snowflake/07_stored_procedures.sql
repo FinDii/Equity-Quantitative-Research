@@ -1,0 +1,217 @@
+USE ROLE SYSADMIN;
+USE WAREHOUSE RESEARCH_WH;
+USE DATABASE EQUITY_RESEARCH;
+USE SCHEMA CLEAN;
+
+CREATE TABLE IF NOT EXISTS CLEAN.DATA_QUALITY_LOG (
+    AUDIT_ID VARCHAR(36),
+    AUDIT_TIME TIMESTAMP_LTZ,
+    TARGET_DATE DATE,
+    TOTAL_ROWS INTEGER,
+    TOTAL_STOCKS INTEGER,
+    DUPLICATE_ROWS INTEGER,
+    MISSING_ROWS INTEGER,
+    INVALID_ROWS INTEGER,
+    MIN_STOCKS INTEGER,
+    AUDIT_STATUS VARCHAR(20)
+);
+
+CREATE OR REPLACE PROCEDURE
+    CLEAN.SP_DAILY_QUALITY_CHECK(
+        P_TARGET_DATE DATE,
+        P_MIN_STOCKS INTEGER
+    )
+
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+
+AS
+$$
+DECLARE
+
+    N_ROWS INTEGER;
+    N_STOCKS INTEGER;
+    N_DUPLICATES INTEGER;
+    N_MISSING INTEGER;
+    N_INVALID INTEGER;
+
+    V_STATUS VARCHAR;
+
+BEGIN
+
+    -- 1. Calculate basic quality metrics
+
+    SELECT
+        COUNT(*),
+
+        COUNT(DISTINCT TRIM(UPPER(TS_CODE))),
+
+        COALESCE(COUNT_IF(
+               TS_CODE IS NULL
+            OR TRIM(TS_CODE) = ''
+            OR OPEN IS NULL
+            OR HIGH IS NULL
+            OR LOW IS NULL
+            OR CLOSE IS NULL
+            OR PRE_CLOSE IS NULL
+            OR CHANGE IS NULL
+            OR PCT_CHG IS NULL
+            OR VOL IS NULL
+            OR AMOUNT IS NULL
+        ), 0),
+
+        COALESCE(COUNT_IF(
+               OPEN <= 0
+            OR HIGH <= 0
+            OR LOW <= 0
+            OR CLOSE <= 0
+            OR PRE_CLOSE <= 0
+            OR VOL < 0
+            OR AMOUNT < 0
+            OR HIGH < LOW
+            OR HIGH < OPEN
+            OR HIGH < CLOSE
+            OR LOW > OPEN
+            OR LOW > CLOSE
+        ), 0)
+
+    INTO
+        :N_ROWS,
+        :N_STOCKS,
+        :N_MISSING,
+        :N_INVALID
+
+    FROM EQUITY_RESEARCH.RAW.DAILY_PRICES_RAW
+
+    WHERE TRADE_DATE::DATE = :P_TARGET_DATE;
+
+
+    -- 2. Detect duplicate records
+
+    SELECT
+        COALESCE(SUM(RECORD_COUNT - 1), 0)
+
+    INTO :N_DUPLICATES
+
+    FROM (
+        SELECT
+            TRIM(UPPER(TS_CODE)),
+            TRADE_DATE::DATE,
+            COUNT(*) AS RECORD_COUNT
+
+        FROM EQUITY_RESEARCH.RAW.DAILY_PRICES_RAW
+
+        WHERE TRADE_DATE::DATE = :P_TARGET_DATE
+
+        GROUP BY
+            TRIM(UPPER(TS_CODE)),
+            TRADE_DATE::DATE
+
+        HAVING COUNT(*) > 1
+    );
+
+
+    -- 3. Assign audit status
+
+    IF (
+           N_ROWS = 0
+        OR N_DUPLICATES > 0
+        OR N_MISSING > 0
+        OR N_INVALID > 0
+    ) THEN
+
+        V_STATUS := 'FAIL';
+
+    ELSEIF (N_STOCKS < P_MIN_STOCKS) THEN
+
+        V_STATUS := 'WARNING';
+
+    ELSE
+
+        V_STATUS := 'PASS';
+
+    END IF;
+
+
+    -- 4. Store the audit result
+
+    INSERT INTO EQUITY_RESEARCH.CLEAN.DATA_QUALITY_LOG (
+        AUDIT_ID,
+        AUDIT_TIME,
+        TARGET_DATE,
+        TOTAL_ROWS,
+        TOTAL_STOCKS,
+        DUPLICATE_ROWS,
+        MISSING_ROWS,
+        INVALID_ROWS,
+        MIN_STOCKS,
+        AUDIT_STATUS
+    )
+    
+    SELECT
+        UUID_STRING(),
+        CURRENT_TIMESTAMP(),
+        :P_TARGET_DATE,
+        :N_ROWS,
+        :N_STOCKS,
+        :N_DUPLICATES,
+        :N_MISSING,
+        :N_INVALID,
+        :P_MIN_STOCKS,
+        :V_STATUS;
+
+    -- 5. Return the audit status
+
+    RETURN V_STATUS;
+
+END;
+$$;
+
+SHOW PROCEDURES IN SCHEMA EQUITY_RESEARCH.CLEAN;
+
+-- Test 1
+CALL CLEAN.SP_DAILY_QUALITY_CHECK(
+    '2026-10-15'::DATE,
+    5000
+);
+
+-- Test 2
+CALL CLEAN.SP_DAILY_QUALITY_CHECK(
+    '2025-12-31'::DATE,
+    5000
+);
+
+SELECT *
+FROM CLEAN.DATA_QUALITY_LOG
+ORDER BY AUDIT_TIME DESC;
+
+CREATE OR REPLACE VIEW
+    CLEAN.V_DATA_QUALITY_MONITOR AS
+
+SELECT
+    AUDIT_TIME,
+    TARGET_DATE,
+
+    TOTAL_ROWS,
+    TOTAL_STOCKS,
+    DUPLICATE_ROWS,
+    MISSING_ROWS,
+    INVALID_ROWS,
+
+    ROUND(
+        100.0 * MISSING_ROWS
+        / NULLIF(TOTAL_ROWS, 0),
+        4
+    ) AS MISSING_PCT,
+
+    ROUND(
+        100.0 * DUPLICATE_ROWS
+        / NULLIF(TOTAL_ROWS, 0),
+        4
+    ) AS DUPLICATE_PCT,
+
+    AUDIT_STATUS
+
+FROM CLEAN.DATA_QUALITY_LOG;
+

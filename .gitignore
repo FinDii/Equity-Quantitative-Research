@@ -221,3 +221,35 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.p8
+
+# Python
+__pycache__/
+.venv/
+.ipynb_checkpoints/
+
+# Local datasets
+data/
+*.parquet
+*.bak
+
+# macOS
+.DS_Store
+
+# R history and workspace
+.Rhistory
+.RData
+.Ruserdata
+
+# Local research backups
+local_backup/
+
+# Research outputs
+outputs/
+artifacts/
